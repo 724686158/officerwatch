@@ -34,6 +34,9 @@ type Stats struct {
 	Skipped     atomic.Int64
 	Errors      atomic.Int64
 	ConsecFails atomic.Int64 // 连续失败次数（成功即归零）
+	// NextRetryIn 是当前退避还差多少秒重试（0 = 没在退避）。
+	// 2026-12：上游 429 时状态页要能看出"我们在退避"，而不是看起来像死了。
+	NextRetryIn atomic.Int64
 	LastSeq     atomic.Int64
 	LastFetch   atomic.Value // time.Time 最近一次成功取到文件
 	LastAdvance atomic.Value // time.Time 游标上次真正前进（确实收到了新击杀）
@@ -71,6 +74,11 @@ type RunConfig struct {
 
 // New 构造采集器。
 func New(st *store.Store, res *esi.Resolver, ec *esi.Client, nt *notify.Notifier, log *slog.Logger) *Collector {
+	return NewWithBase(st, res, ec, nt, log, "")
+}
+
+// NewWithBase 同 New，但可指定 R2Z2 base（端到端测试指向本地 mock）。
+func NewWithBase(st *store.Store, res *esi.Resolver, ec *esi.Client, nt *notify.Notifier, log *slog.Logger, r2z2Base string) *Collector {
 	return &Collector{
 		st:           st,
 		res:          res,
@@ -79,7 +87,7 @@ func New(st *store.Store, res *esi.Resolver, ec *esi.Client, nt *notify.Notifier
 		nt:           nt,
 		log:          log,
 		stt:          &Stats{Started: time.Now()},
-		r2z2:         source.NewR2Z2(""),
+		r2z2:         source.NewR2Z2WithBase(r2z2Base, ""),
 		zkb:          source.NewZKB(""),
 	}
 }
@@ -388,6 +396,9 @@ func (c *Collector) RunR2Z2(ctx context.Context) error {
 	c.st.AddEvent("info", "collect", fmt.Sprintf("R2Z2 采集启动，起始序列 %d", seq))
 
 	var lastFrontierCheck time.Time
+	// 两条退避曲线：限流（429）用长曲线，其它网络错误用短曲线。
+	rateBackoff := newBackoff(30*time.Second, 30*time.Minute)
+	netBackoff := newBackoff(15*time.Second, 5*time.Minute)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -427,18 +438,36 @@ func (c *Collector) RunR2Z2(ctx context.Context) error {
 			case <-time.After(5 * time.Minute):
 			}
 			continue
-		case err != nil:
+		case source.IsRateLimited(err):
+			// 429 = 上游限流。**指数退避**，优先听上游的 Retry-After。
+			// 绝不能 15 秒重试一次：那只会让限流更难解除（2026-12 实测刷了 200+ 次）。
 			c.fail(err)
+			wait := nextWait(err, rateBackoff, netBackoff)
+			c.stt.NextRetryIn.Store(int64(wait.Seconds()))
+			c.log.Warn("上游限流，退避", "wait", wait.Round(time.Second), "consecutive", c.stt.ConsecFails.Load())
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(15 * time.Second):
+			case <-time.After(wait):
+			}
+			continue
+		case err != nil:
+			c.fail(err)
+			wait := netBackoff.next()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(wait):
 			}
 			continue
 		}
 
 		c.Handle(ctx, p)
 		c.ok()
+		// 成功即复位两条退避曲线，下次故障从最小间隔重新开始。
+		rateBackoff.reset()
+		netBackoff.reset()
+		c.stt.NextRetryIn.Store(0)
 		c.stt.AtFrontier.Store(false)
 		c.stt.Waits.Store(0)
 		seq++

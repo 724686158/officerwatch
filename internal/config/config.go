@@ -19,7 +19,10 @@ type Config struct {
 	DataDir string `json:"dataDir"` // 数据目录，默认 ./data
 	DBPath  string `json:"dbPath"`  // SQLite 路径，默认 <dataDir>/officerwatch.db
 
-	ESIBase            string `json:"esiBase"`            // 默认 https://esi.evetech.net/latest
+	ESIBase string `json:"esiBase"` // 默认 https://esi.evetech.net/latest
+	// R2Z2Base 默认 https://r2z2.zkillboard.com；留出覆盖口是为了
+	// 端到端测试（指向本地 mock）和走代理，生产不用改。
+	R2Z2Base           string `json:"r2z2Base"`
 	UserAgent          string `json:"userAgent"`          // 给 zkb / ESI / R2Z2 用，必须非空（Cloudflare 会拦空 UA）
 	Source             string `json:"source"`             // r2z2 | zkb | both，默认 r2z2
 	ZKBIntervalSeconds int    `json:"zkbIntervalSeconds"` // zkb 模式轮询间隔，默认 600

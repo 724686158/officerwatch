@@ -12,9 +12,11 @@ package source
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +28,60 @@ var ErrNotYet = fmt.Errorf("not yet")
 
 // ErrBanned 表示被 Cloudflare 拦了（403），要长退避。
 var ErrBanned = fmt.Errorf("forbidden")
+
+// RateLimitedError 是上游返回 429（限流）。
+//
+// 2026-12 的事故：R2Z2 返回 429 时被当成普通错误，采集器每 15 秒重试一次，
+// 连续 200+ 次失败、告警文案还写成"我们到上游的网络不通，查 DNS"——
+// 方向完全错了，而且持续重试只会让限流更难解除。
+//
+// 现在把"限流"单独建模：调用方按 RetryAfter（或指数退避）等待，
+// 告警也要如实说是上游限流、我们在退避，不是网络故障。
+type RateLimitedError struct {
+	// RetryAfter 是上游 Retry-After 头给出的建议等待时长（0 = 上游没给）。
+	RetryAfter time.Duration
+	// Seq 是触发限流的序列号（0 = 取 sequence.json 时被限流）。
+	Seq int64
+}
+
+func (e *RateLimitedError) Error() string {
+	if e.Seq > 0 {
+		return fmt.Sprintf("sequence %d HTTP 429（上游限流）", e.Seq)
+	}
+	return "HTTP 429（上游限流）"
+}
+
+// IsRateLimited 判断 err 是否是限流错误。
+func IsRateLimited(err error) bool {
+	var rl *RateLimitedError
+	return errors.As(err, &rl)
+}
+
+// RetryAfterOf 取上游建议的等待时长（没有则 0）。
+func RetryAfterOf(err error) time.Duration {
+	var rl *RateLimitedError
+	if errors.As(err, &rl) {
+		return rl.RetryAfter
+	}
+	return 0
+}
+
+// parseRetryAfter 解析 Retry-After：既支持秒数，也支持 HTTP 日期。
+func parseRetryAfter(v string) time.Duration {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	if n, err := strconv.Atoi(v); err == nil && n > 0 {
+		return time.Duration(n) * time.Second
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
 
 func newHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
@@ -48,40 +104,52 @@ type R2Z2 struct {
 
 // NewR2Z2 构造。
 func NewR2Z2(ua string) *R2Z2 {
+	return NewR2Z2WithBase("", ua)
+}
+
+// NewR2Z2WithBase 允许指定 base（默认官方地址）。
+func NewR2Z2WithBase(base, ua string) *R2Z2 {
 	if ua == "" {
 		ua = "officerwatch/1.0 (+https://github.com/724686158/officerwatch)"
 	}
-	return &R2Z2{Base: "https://r2z2.zkillboard.com", UA: ua, hc: newHTTPClient(30 * time.Second)}
+	if base == "" {
+		base = "https://r2z2.zkillboard.com"
+	}
+	return &R2Z2{Base: strings.TrimRight(base, "/"), UA: ua, hc: newHTTPClient(30 * time.Second)}
 }
 
-func (r *R2Z2) get(ctx context.Context, path string) ([]byte, int, error) {
+func (r *R2Z2) get(ctx context.Context, path string) ([]byte, int, time.Duration, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.Base+path, nil)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	// Cloudflare 会因为空 UA 直接 403 —— 这行不能省。
 	req.Header.Set("User-Agent", r.UA)
 	req.Header.Set("Accept", "application/json")
 	resp, err := r.hc.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	defer resp.Body.Close()
+	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return nil, resp.StatusCode, err
+		return nil, resp.StatusCode, retryAfter, err
 	}
-	return body, resp.StatusCode, nil
+	return body, resp.StatusCode, retryAfter, nil
 }
 
 // Sequence 取当前最新序列号（用于冷启动定位）。
 func (r *R2Z2) Sequence(ctx context.Context) (int64, error) {
-	body, code, err := r.get(ctx, "/ephemeral/sequence.json")
+	body, code, retryAfter, err := r.get(ctx, "/ephemeral/sequence.json")
 	if err != nil {
 		return 0, err
 	}
 	if code == http.StatusForbidden {
 		return 0, ErrBanned
+	}
+	if code == http.StatusTooManyRequests {
+		return 0, &RateLimitedError{RetryAfter: retryAfter}
 	}
 	if code != http.StatusOK {
 		return 0, fmt.Errorf("sequence.json HTTP %d", code)
@@ -95,9 +163,9 @@ func (r *R2Z2) Sequence(ctx context.Context) (int64, error) {
 	return v.Sequence, nil
 }
 
-// Fetch 取某个序列号的 killmail；404 返回 ErrNotYet。
+// Fetch 取某个序列号的 killmail；404 返回 ErrNotYet，429 返回 *RateLimitedError。
 func (r *R2Z2) Fetch(ctx context.Context, seq int64) (*model.Payload, error) {
-	body, code, err := r.get(ctx, fmt.Sprintf("/ephemeral/%d.json", seq))
+	body, code, retryAfter, err := r.get(ctx, fmt.Sprintf("/ephemeral/%d.json", seq))
 	if err != nil {
 		return nil, err
 	}
@@ -107,6 +175,8 @@ func (r *R2Z2) Fetch(ctx context.Context, seq int64) (*model.Payload, error) {
 		return nil, ErrNotYet
 	case http.StatusForbidden:
 		return nil, ErrBanned
+	case http.StatusTooManyRequests:
+		return nil, &RateLimitedError{RetryAfter: retryAfter, Seq: seq}
 	default:
 		return nil, fmt.Errorf("sequence %d HTTP %d", seq, code)
 	}

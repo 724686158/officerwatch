@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -123,7 +124,7 @@ func main() {
 	logger.Info("启动", "version", version, "listen", cfg.Listen, "db", cfg.DBPath,
 		"source", cfg.Source, "channels", chNames)
 
-	col := collect.New(st, res, ec, nt, logger)
+	col := collect.NewWithBase(st, res, ec, nt, logger, cfg.R2Z2Base)
 	col.SetMaxNotifyAge(time.Duration(cfg.NotifyMaxAgeMinutes) * time.Minute)
 
 	// 启动计数：巡检靠它识别"中途被重启过"
@@ -223,7 +224,7 @@ func main() {
 			failAlertAfter   = 10 * time.Minute
 			behindAlertAfter = 15 * time.Minute
 			upstreamIdle     = 45 * time.Minute
-			alertCooldown    = 30 * time.Minute
+			alertCooldown    = 6 * time.Hour
 			fallbackAfter    = 10 * time.Minute
 		)
 		for {
@@ -248,10 +249,31 @@ func main() {
 			)
 			switch {
 			case fails >= 3 && idle >= failAlertAfter:
-				title = "连不上 zKillboard"
-				body = fmt.Sprintf("连续 %d 次拉取失败，已 %d 分钟没有成功。\n最近错误：%s\n\n"+
-					"服务进程正常，是我们到 r2z2.zkillboard.com 的网络不通（连接重置/超时）。\n"+
-					"服务器本身可能没问题，先看看出网和 DNS。", fails, int(idle.Minutes()), errText(stt))
+				// ★ 2026-12：按**真实错误类型**给结论。
+				// 原来不管什么错误都写"我们到上游的网络不通，查 DNS"，
+				// 而实际是 429 限流 —— 用户按错方向查了好几天。
+				lastErr := errText(stt)
+				switch {
+				case strings.Contains(lastErr, "429"):
+					title = "上游限流（HTTP 429）"
+					body = fmt.Sprintf("连续 %d 次拉取失败，已 %d 分钟没有成功。\n最近错误：%s\n\n"+
+						"这是 r2z2.zkillboard.com 在**限流**，不是本地网络或 DNS 故障。\n"+
+						"采集器已进入指数退避（30s → 30m 封顶），不需要人工处理；\n"+
+						"退避期间状态页会显示下次重试倒计时，恢复后会自动追上。",
+						fails, int(idle.Minutes()), lastErr)
+				case strings.Contains(lastErr, "403"):
+					title = "R2Z2 拒绝访问（HTTP 403）"
+					body = fmt.Sprintf("连续 %d 次拉取失败，已 %d 分钟没有成功。\n最近错误：%s\n\n"+
+						"403 通常是 Cloudflare 拦了 UA 或 IP。\n"+
+						"先确认服务器出网正常，再换 UA/等封禁窗口过去。",
+						fails, int(idle.Minutes()), lastErr)
+				default:
+					title = "连不上 zKillboard"
+					body = fmt.Sprintf("连续 %d 次拉取失败，已 %d 分钟没有成功。\n最近错误：%s\n\n"+
+						"服务进程正常，是我们到 r2z2.zkillboard.com 的网络不通（连接重置/超时）。\n"+
+						"服务器本身可能没问题，先看看出网和 DNS。",
+						fails, int(idle.Minutes()), lastErr)
+				}
 				alert = true
 			case !atFrontier && idle >= behindAlertAfter:
 				title = "采集落后于上游"
